@@ -17,30 +17,16 @@ import torchlens as tl
 from graphviz import Source
 from pydantic import BaseModel
 
-class _MultiInputUnsupported(Exception):
-    pass
-
-def _build_tl_kwargs(tmpdir: str, enable_input_flags: bool, input_count: int) -> Dict[str, object]:
-    kwargs: Dict[str, object] = {
-        "vis_opt": "unrolled",
-        "layers_to_save": "all",
-        "vis_save_only": True,
-        "vis_fileformat": "svg",
-        "vis_outpath": str(Path(tmpdir) / "torchlens_graph"),
-    }
-    sig = inspect.signature(tl.log_forward_pass)
-    param_names = set(sig.parameters)
-    input_flag_names = (
-        "save_input_tensors", "save_inputs", "save_input_args", "save_args",
-        "save_function_args", "save_input_activations", "save_activations",
-    )
-    if enable_input_flags:
-        for name in input_flag_names:
-            if name in param_names:
-                kwargs[name] = True
-    if "input_arg_names" in param_names:
-        kwargs["input_arg_names"] = [f"x{i}" for i in range(max(1, input_count))]
-    return kwargs
+def _forward_inputs(model: nn.Module, inputs: List[torch.Tensor]) -> List[torch.Tensor]:
+    """Return as many inputs as model.forward accepts positionally."""
+    try:
+        params = list(inspect.signature(model.forward).parameters.values())
+    except (TypeError, ValueError):
+        return inputs[:1]
+    if any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params):
+        return inputs
+    positional = [p for p in params if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+    return inputs[:max(1, len(positional))]
 
 class MultiInputIdentity(torch.nn.Module):
     def forward(self, *inputs: Any) -> Any: 
@@ -186,27 +172,20 @@ def run_trace(req: TraceRequest) -> TraceResponse:
     svg_b64: Optional[str] = None
     history = None
     warnings = []
-    
-    if len(inputs) > 1:
-        warnings.extend([
-            "Multiple inputShapes provided; TorchLens will be invoked with the first input only.",
-            "Limitation: TorchLens trace does not reliably support true multi-input models.",
-        ])
+
+    trace_inputs = _forward_inputs(model, inputs)
+    if len(trace_inputs) < len(inputs):
+        warnings.append(
+            f"{len(inputs)} inputShapes provided but the model's forward takes {len(trace_inputs)}; "
+            f"tracing with the first {len(trace_inputs)}."
+        )
 
     with tempfile.TemporaryDirectory() as tmpdir:
         with torch.no_grad():
-            tl_kwargs = _build_tl_kwargs(tmpdir, enable_input_flags=True, input_count=len(inputs))
+            history = tl.trace(model, trace_inputs)
 
-            def _call_torchlens(**kwargs: object) -> object:
-                return tl.log_forward_pass(model, inputs[0], **kwargs)
-
-            try:
-                history = _call_torchlens(**tl_kwargs)
-            except UnboundLocalError:
-                tl_kwargs = _build_tl_kwargs(tmpdir, enable_input_flags=False, input_count=len(inputs))
-                history = _call_torchlens(**tl_kwargs)
-
-        dot_graph = getattr(history, "dot_graph", None) or getattr(getattr(history, "graph", None), "dot_graph", None)
+        drawing = history.draw(str(Path(tmpdir) / "torchlens_graph"), file_format="svg")
+        dot_graph = str(drawing)
         if dot_graph:
             svg_bytes = Source(dot_graph).pipe(format="svg")
             svg_b64 = base64.b64encode(svg_bytes).decode("utf-8")
@@ -215,110 +194,35 @@ def run_trace(req: TraceRequest) -> TraceResponse:
             if svg_path and svg_path.exists():
                 svg_b64 = base64.b64encode(svg_path.read_bytes()).decode("utf-8")
 
-    entries: List[TraceEntry] = []
-    
-    def tensor_shape_to_str(val: object) -> Optional[str]:
-        if val is None: return None
-        try:
-            if isinstance(val, torch.Tensor): return str(tuple(val.shape))
-        except Exception: pass
-        if hasattr(val, "shape"):
-            try: return str(tuple(val.shape))
-            except Exception: pass
-        if isinstance(val, (list, tuple)):
-            shapes = []
-            for item in val:
-                try:
-                    if isinstance(item, torch.Tensor):
-                        shapes.append(str(tuple(item.shape)))
-                        continue
-                except Exception: pass
-                if hasattr(item, "shape"):
-                    try:
-                        shapes.append(str(tuple(item.shape)))
-                        continue
-                    except Exception:
-                        shapes.append(str(item))
-                        continue
-                shapes.append(str(item))
-            if shapes: return shapes[0] if len(shapes) == 1 else "[" + ", ".join(shapes) + "]"
-            return None
-        return str(val)
-
-    def tensor_dtype_to_str(val: object) -> Optional[str]:
-        try:
-            if isinstance(val, torch.Tensor): return str(val.dtype)
-        except Exception: pass
-        if isinstance(val, (list, tuple)) and val:
-            for item in val:
-                dt = tensor_dtype_to_str(item)
-                if dt: return dt
-        return None
-
-    def prefer_nonempty(primary: object, fallback: object) -> object:
-        if primary is None or (isinstance(primary, (list, tuple)) and not primary):
-            return fallback
-        return primary
-
-    def parent_shapes_from_layer(layer: object) -> Optional[str]:
-        parent_layers = getattr(layer, "parent_layers", None)
-        if not parent_layers: return None
-        shapes: List[str] = []
-        for parent in parent_layers:
-            try: parent_layer = history[parent]
-            except Exception: continue
-            parent_shape = tensor_shape_to_str(getattr(parent_layer, "tensor_shape", None))
-            if parent_shape: shapes.append(parent_shape)
-        if not shapes: return None
-        return shapes[0] if len(shapes) == 1 else "[" + ", ".join(shapes) + "]"
+    def shape_str(shape: object) -> Optional[str]:
+        return None if shape is None else str(tuple(shape))
 
     def _extract_entries(history_obj: object) -> List[TraceEntry]:
         extracted = []
-        labels_local = getattr(history_obj, "layer_labels", None)
-        layer_dict = getattr(history_obj, "layers", None)
-        
-        iterator = []
-        if labels_local:
-            iterator = [history_obj[lbl] for lbl in labels_local]
-        elif layer_dict:
-            iterator = layer_dict.values()
-
-        for layer in iterator:
-            scope = getattr(layer, "layer_label", getattr(layer, "layer_name", ""))
-            op = getattr(layer, "layer_type", getattr(layer, "layer_hooked_type", ""))
-            tensor_contents = getattr(layer, "tensor_contents", None)
-            layer_input_tensors = getattr(layer, "input_tensors", None)
-            input_dims = getattr(layer, "input_dims", None) or getattr(layer, "input_shapes", None) or getattr(layer, "input_shape", None)
-            output_dims = getattr(layer, "output_dims", None) or getattr(layer, "output_shapes", None) or getattr(layer, "output_shape", None)
-            tensor_shape = getattr(layer, "tensor_shape", None)
-
-            preferred_input = prefer_nonempty(layer_input_tensors, input_dims)
-            preferred_output = prefer_nonempty(tensor_contents, output_dims)
-            if preferred_output is None and tensor_shape is not None:
-                preferred_output = tensor_shape
-            if preferred_input is None:
-                preferred_input = parent_shapes_from_layer(layer)
-            if preferred_input is None and getattr(layer, "is_input_layer", False) and req.inputShapes:
-                preferred_input = [tuple(req.inputShapes[0])]
-
-            dtype_val = (
-                getattr(layer, "input_dtype", None) or getattr(layer, "dtype", None)
-                or tensor_dtype_to_str(tensor_contents) or tensor_dtype_to_str(layer_input_tensors)
-            )
+        for layer in history_obj.layers:
+            if layer.is_input:
+                input_shape = shape_str(layer.shape)
+            else:
+                shapes = [tuple(s) for s in layer.input_shapes if s is not None]
+                if len(shapes) == 1:
+                    input_shape = str(list(shapes[0]))
+                else:
+                    input_shape = "[" + ", ".join(str(s) for s in shapes) + "]" if shapes else None
+            label = str(layer.label).split(":")[0]
             extracted.append(
                 TraceEntry(
-                    id=str(scope), scope=str(scope), op=str(op),
-                    inputShape=tensor_shape_to_str(preferred_input),
-                    outputShape=tensor_shape_to_str(preferred_output),
-                    dtype=str(dtype_val) if dtype_val is not None else None, nodeIds=[]
+                    id=label, scope=label, op=str(layer.type),
+                    inputShape=input_shape,
+                    outputShape=shape_str(layer.shape),
+                    dtype=str(layer.dtype) if layer.dtype is not None else None, nodeIds=[]
                 )
             )
         return extracted
 
+    entries: List[TraceEntry] = []
     if history:
         entries = _extract_entries(history)
 
-    warnings = warnings + (list(getattr(history, "warnings", [])) if history else [])
     if not svg_b64: warnings.append("TorchLens did not return a graph SVG; check DOT generation or vis options.")
     
     summary_text = str(history) if history else None
